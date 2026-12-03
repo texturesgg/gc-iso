@@ -1,0 +1,11 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=${prefix}/include
+
+Name: gc-iso
+Description: C99 ABI for gc-iso GameCube/Wii disc DVD runtime
+Version: @VERSION@
+Libs: -L${libdir} -lgc_iso
+Libs.private: -lpthread -ldl -lm
+Cflags: -I${includedir}

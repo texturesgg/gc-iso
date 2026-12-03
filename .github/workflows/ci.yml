@@ -1,0 +1,120 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            runs-on: blacksmith-4vcpu-ubuntu-2404
+            check_extras: true
+          - name: macOS
+            runs-on: blacksmith-6vcpu-macos-15
+            check_extras: false
+          - name: Windows
+            runs-on: blacksmith-4vcpu-windows-2025
+            check_extras: false
+    runs-on: ${{ matrix.runs-on }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        if: matrix.check_extras
+        run: cargo fmt --all -- --check
+
+      - name: Lint
+        run: |
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked --all-features --all-targets -- -D warnings
+          cargo clippy --locked --no-default-features --all-targets -- -D warnings
+          cargo clippy --locked --features dvd,c-api --all-targets -- -D warnings
+
+      - name: Test
+        run: |
+          cargo test --locked
+          cargo test --locked --no-default-features
+          cargo test --locked --features dvd,c-api
+          cargo test --locked --all-features
+
+      - name: Docs
+        if: matrix.check_extras
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --no-deps --all-features
+
+      - name: Package
+        if: matrix.check_extras
+        run: cargo package --locked
+
+  c-abi:
+    name: C99 ABI (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            runs-on: blacksmith-4vcpu-ubuntu-2404
+            os: linux
+          - name: macOS
+            runs-on: blacksmith-6vcpu-macos-15
+            os: macos
+          - name: Windows
+            runs-on: blacksmith-4vcpu-windows-2025
+            os: windows
+    runs-on: ${{ matrix.runs-on }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build C99 library
+        run: cargo build --release --locked -p gc-iso-c
+
+      - name: Test C99 static, shared, and C++17 (Unix)
+        if: matrix.os != 'windows'
+        run: |
+          set -euo pipefail
+          RPATH_FLAG="-Wl,-rpath,$PWD/target/release"
+          STATIC_LIBS="-lpthread -ldl -lm"
+          cc -std=c99 -Wall -Wextra -Werror -pedantic -Dbool=int -Iinclude \
+            bindings/c/tests/smoke.c target/release/libgc_iso.a $STATIC_LIBS -o smoke-static
+          ./smoke-static
+          cc -std=c99 -Wall -Wextra -Werror -pedantic -Iinclude \
+            bindings/c/tests/smoke.c -Ltarget/release "$RPATH_FLAG" -lgc_iso -o smoke-shared
+          ./smoke-shared
+          c++ -std=c++17 -Wall -Wextra -Werror -pedantic -Iinclude \
+            -x c++ bindings/c/tests/smoke.c -x none target/release/libgc_iso.a $STATIC_LIBS -o smoke-cpp
+          ./smoke-cpp
+
+      - name: Setup MSVC
+        if: matrix.os == 'windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Test C99 static and DLL (Windows)
+        if: matrix.os == 'windows'
+        shell: cmd
+        run: |
+          cl /nologo /W4 /WX /DGC_ISO_STATIC /Iinclude bindings\c\tests\smoke.c target\release\gc_iso.lib ws2_32.lib userenv.lib bcrypt.lib ntdll.lib /Fe:smoke-static.exe
+          smoke-static.exe
+          copy /Y target\release\gc_iso.dll .
+          cl /nologo /W4 /WX /Iinclude bindings\c\tests\smoke.c target\release\gc_iso.dll.lib /Fe:smoke-shared.exe
+          smoke-shared.exe

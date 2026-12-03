@@ -1,0 +1,28 @@
+[package]
+name = "gc-iso-c"
+version = "0.3.0"
+edition = "2024"
+license = "MIT"
+authors = ["Saavylab LLC <jayson@saavylab.com>"]
+repository = "https://github.com/texturesgg/gc-iso"
+description = "C99 / C++17 ABI bindings for gc-iso (GameCube/Wii DVD runtime and Dolphin DVD* ABI)"
+publish = false
+
+[lib]
+name = "gc_iso"
+crate-type = ["staticlib", "cdylib"]
+doc = false
+doctest = false
+
+[features]
+default = ["compressed"]
+compressed = ["gc-iso/compressed"]
+
+[dependencies]
+gc-iso = { path = "../..", features = ["c-api"] }
+
+[lints.rust]
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

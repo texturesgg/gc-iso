@@ -1,0 +1,189 @@
+name: Release
+
+# A tag `v<version>` (matching `package.version` across Rust and C99) verifies
+# the workspace, builds C99 archives for Linux/macOS/Windows, publishes the
+# Rust crate to crates.io, and attaches all artifacts to the GitHub release.
+#
+# Authentication for crates.io (in the `release` GitHub environment):
+#   - Preferred: configure crates.io Trusted Publishing for this workflow
+#     (`texturesgg/gc-iso`, workflow `release.yml`, environment `release`).
+#   - Fallback: set a `CARGO_REGISTRY_TOKEN` secret in the `release` environment.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - Cargo.toml
+      - bindings/c/Cargo.toml
+      - include/gc_iso.h
+      - .github/workflows/release.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check tag matches package versions
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          set -euo pipefail
+          tag_version="${GITHUB_REF_NAME#v}"
+          rust_version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "gc-iso") | .version')"
+          c_major="$(awk '/^#define GC_ISO_VERSION_MAJOR /{print $3}' include/gc_iso.h)"
+          c_minor="$(awk '/^#define GC_ISO_VERSION_MINOR /{print $3}' include/gc_iso.h)"
+          c_patch="$(awk '/^#define GC_ISO_VERSION_PATCH /{print $3}' include/gc_iso.h)"
+          c_version="${c_major}.${c_minor}.${c_patch}"
+          for pair in "Cargo.toml:$rust_version" "gc_iso.h:$c_version"; do
+            name="${pair%%:*}"
+            ver="${pair#*:}"
+            if [ "$ver" != "$tag_version" ]; then
+              echo "tag $GITHUB_REF_NAME does not match $name version $ver" >&2
+              exit 1
+            fi
+          done
+
+      - name: Format, lint, test, docs, package
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked --all-features --all-targets -- -D warnings
+          cargo clippy --locked --no-default-features --all-targets -- -D warnings
+          cargo clippy --locked --features dvd,c-api --all-targets -- -D warnings
+          cargo test --locked
+          cargo test --locked --no-default-features
+          cargo test --locked --features dvd,c-api
+          cargo test --locked --all-features
+          cargo doc --locked --no-deps --all-features
+          cargo package --locked
+
+  build-c:
+    name: C99 archive (${{ matrix.target }})
+    needs: [verify]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-linux
+            runs-on: blacksmith-4vcpu-ubuntu-2404
+            os: linux
+          - target: aarch64-macos
+            runs-on: blacksmith-6vcpu-macos-15
+            os: macos
+          - target: x86_64-windows
+            runs-on: blacksmith-4vcpu-windows-2025
+            os: windows
+    runs-on: ${{ matrix.runs-on }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build C99 library
+        run: cargo build --release --locked -p gc-iso-c
+
+      - name: Package C99 archive (Unix)
+        if: matrix.os != 'windows'
+        run: |
+          set -euo pipefail
+          ver="${GITHUB_REF_NAME:-v0.0.0}"
+          pkg="gc-iso-c-${ver}-${{ matrix.target }}"
+          mkdir -p "$pkg/include" "$pkg/lib/pkgconfig" "$pkg/lib/cmake/GcIso"
+          cp include/gc_iso.h "$pkg/include/"
+          cp target/release/libgc_iso.a "$pkg/lib/"
+          if [ "${{ matrix.os }}" = "macos" ]; then
+            cp target/release/libgc_iso.dylib "$pkg/lib/"
+          else
+            cp target/release/libgc_iso.so "$pkg/lib/"
+          fi
+          sed -e "s|@PREFIX@|/usr/local|g" -e "s|@VERSION@|${ver#v}|g" \
+            bindings/c/gc-iso.pc.in > "$pkg/lib/pkgconfig/gc-iso.pc"
+          cp bindings/c/GcIsoConfig.cmake "$pkg/lib/cmake/GcIso/"
+          cp LICENSE bindings/c/README.md "$pkg/"
+          mkdir -p dist
+          tar -czf "dist/${pkg}.tar.gz" "$pkg"
+
+      - name: Package C99 archive (Windows)
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { 'v0.0.0' }
+          $pkg = "gc-iso-c-$ver-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force "$pkg/include", "$pkg/lib/cmake/GcIso", "dist" | Out-Null
+          Copy-Item include/gc_iso.h "$pkg/include/"
+          Copy-Item target/release/gc_iso.lib, target/release/gc_iso.dll, target/release/gc_iso.dll.lib "$pkg/lib/"
+          Copy-Item bindings/c/GcIsoConfig.cmake "$pkg/lib/cmake/GcIso/"
+          Copy-Item LICENSE, bindings/c/README.md "$pkg/"
+          Compress-Archive -Path $pkg -DestinationPath "dist/$pkg.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: c-${{ matrix.target }}
+          path: dist/*
+
+  publish:
+    name: Publish
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [verify, build-c]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      HAS_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN != '' && 'true' || 'false' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: release-assets
+        run: sha256sum * > SHA256SUMS
+
+      - name: Exchange OIDC token for crates.io publish token
+        if: env.HAS_REGISTRY_TOKEN != 'true'
+        id: crates-auth
+        uses: rust-lang/crates-io-auth-action@v1
+
+      - name: Publish to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || steps.crates-auth.outputs.token }}
+        run: cargo publish --locked
+
+      - name: Create GitHub release with C99 artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" release-assets/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "gc-iso ${GITHUB_REF_NAME#v}" \
+              --generate-notes
+          else
+            gh release upload "$GITHUB_REF_NAME" release-assets/* \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          fi
