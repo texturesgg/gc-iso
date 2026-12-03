@@ -614,7 +614,8 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    // macOS APFS rejects invalid UTF-8 bytes in filenames (EILSEQ); test on non-macOS Unix.
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn non_utf8_osstr_paths_are_supported() {
         use std::ffi::OsStr;
